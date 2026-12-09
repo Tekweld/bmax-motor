@@ -1447,6 +1447,8 @@ const _VND_BOXER_FALLBACK = {
 };
 const _VND_DEFAULT_FALLBACK = { nome:'Billy', tipo:'VE', cor:'#10b981' };
 let _VND_MAP = null;         // null = ainda não carregado
+let _VND_POR_NOME = {};      // primeiro nome (minúsculo) -> vendedor: o vendedor técnico do MUNICÍPIO vem com nome ('Lucas Ferreira') e casa com o cadastro ('Lucas')
+const _vndChave = n => String(n || '').trim().split(/\s+/)[0].toLowerCase();
 let _VND_DEFAULT = _VND_DEFAULT_FALLBACK;
 
 async function loadVendedoresFromSB() {
@@ -1457,16 +1459,19 @@ async function loadVendedoresFromSB() {
     );
     if (!r.ok) throw new Error();
     const rows = await r.json();
-    const map = {};
+    const map = {}, porNome = {};
     let fallback = null;
     for (const v of rows) {
       if (v.fallback) { fallback = v; continue; }
+      porNome[_vndChave(v.nome)] = v;
       for (const ddd of (v.ddds || [])) map[ddd] = v;
     }
     _VND_MAP = map;
+    _VND_POR_NOME = porNome;
     if (fallback) _VND_DEFAULT = fallback;
   } catch {
     _VND_MAP = _VND_BOXER_FALLBACK;
+    _VND_POR_NOME = Object.fromEntries(Object.values(_VND_BOXER_FALLBACK).map(v => [_vndChave(v.nome), v]));
     _VND_DEFAULT = _VND_DEFAULT_FALLBACK;
   }
 }
@@ -1476,19 +1481,25 @@ function getVendedorBoxer(ddd) {
   return (ddd && map[+ddd]) || _VND_DEFAULT;
 }
 
+// Vendedor técnico do LEAD: pelo MUNICÍPIO (planilha IBGE de 30/11, coluna vendedor_tecnico da cobertura); sem município na planilha, cai no DDD como antes (André, 09/12/2026)
+function getVendedorDoLead(geo) {
+  const porMunicipio = geo && geo.vendedorTecnico ? (_VND_POR_NOME[_vndChave(geo.vendedorTecnico)] || null) : null;
+  return porMunicipio || getVendedorBoxer(geo && geo.ddd);
+}
+
 async function getRepBmax(ibge, cidade, estado) {
   const hdrs = { 'apikey': SB_ANON, 'Authorization': `Bearer ${SB_ANON}` };
   try {
     if (ibge) {
-      const r = await fetch(`${SB_URL}/rest/v1/comercial_bmax_cobertura?ibge_codigo=eq.${ibge}&select=rep_bmax,ddd,mesorregiao`, { headers: hdrs });
-      if (r.ok) { const d = await r.json(); if (d?.length) return { rep_bmax: d[0].rep_bmax||null, ddd: d[0].ddd||null, mesorregiao: d[0].mesorregiao||null }; }
+      const r = await fetch(`${SB_URL}/rest/v1/comercial_bmax_cobertura?ibge_codigo=eq.${ibge}&select=rep_bmax,ddd,mesorregiao,vendedor_tecnico`, { headers: hdrs });
+      if (r.ok) { const d = await r.json(); if (d?.length) return { rep_bmax: d[0].rep_bmax||null, ddd: d[0].ddd||null, mesorregiao: d[0].mesorregiao||null, vendedor_tecnico: d[0].vendedor_tecnico||null }; }
     }
     if (cidade && estado) {
-      const r = await fetch(`${SB_URL}/rest/v1/comercial_bmax_cobertura?cidade=ilike.${encodeURIComponent(cidade)}&estado=eq.${estado}&select=rep_bmax,ddd,mesorregiao&limit=1`, { headers: hdrs });
-      if (r.ok) { const d = await r.json(); if (d?.length) return { rep_bmax: d[0].rep_bmax||null, ddd: d[0].ddd||null, mesorregiao: d[0].mesorregiao||null }; }
+      const r = await fetch(`${SB_URL}/rest/v1/comercial_bmax_cobertura?cidade=ilike.${encodeURIComponent(cidade)}&estado=eq.${estado}&select=rep_bmax,ddd,mesorregiao,vendedor_tecnico&limit=1`, { headers: hdrs });
+      if (r.ok) { const d = await r.json(); if (d?.length) return { rep_bmax: d[0].rep_bmax||null, ddd: d[0].ddd||null, mesorregiao: d[0].mesorregiao||null, vendedor_tecnico: d[0].vendedor_tecnico||null }; }
     }
   } catch {}
-  return { rep_bmax: null, ddd: null, mesorregiao: null };
+  return { rep_bmax: null, ddd: null, mesorregiao: null, vendedor_tecnico: null };
 }
 
 let revendas  = [];
@@ -2096,7 +2107,7 @@ async function geocodeLead() {
   a.value = geo.addr || `${geo.city||''}/${geo.state||''}`;
   const cobInfo = await getRepBmax(geo.ibge, geo.city, geo.state);
   const dddFinal = geo.ddd ? +geo.ddd : (cobInfo.ddd || null);
-  leadGeo = { city: geo.city, state: geo.state, ddd: dddFinal, ibge: geo.ibge || null, repBmax: cobInfo.rep_bmax, mesorregiao: cobInfo.mesorregiao || null };
+  leadGeo = { city: geo.city, state: geo.state, ddd: dddFinal, ibge: geo.ibge || null, repBmax: cobInfo.rep_bmax, mesorregiao: cobInfo.mesorregiao || null, vendedorTecnico: cobInfo.vendedor_tecnico || null };
 
   if (!geo.lat) {
     s.innerHTML = '<span class="pill pill-warn">⚠️ Endereço ok · sem coordenadas — distância indisponível</span>';
@@ -2295,7 +2306,7 @@ async function classify() {
       return { ...revendaIndicante, km: km ?? 0, _foraRaio: km !== null && km > CFG.raio };
     })() : revendaPrincipal();
     // Vendedor e rep
-    const p12vnd = (leadGeo && leadGeo.ddd) ? getVendedorBoxer(leadGeo.ddd) : null;
+    const p12vnd = (leadGeo && (leadGeo.vendedorTecnico || leadGeo.ddd)) ? getVendedorDoLead(leadGeo) : null;
     const p12vndInner = leadGeo
       ? (p12vnd
           ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -2493,7 +2504,7 @@ async function classify() {
   }
 
   // ── Vendedor Boxer responsável ─────────────────────────────────
-  const vnd = (leadGeo && leadGeo.ddd) ? getVendedorBoxer(leadGeo.ddd) : null;
+  const vnd = (leadGeo && (leadGeo.vendedorTecnico || leadGeo.ddd)) ? getVendedorDoLead(leadGeo) : null;
   const vndInner = leadGeo
     ? (vnd
         ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -4027,7 +4038,7 @@ async function cobBuscar() {
 
   try {
     var res = await sbClient.from('comercial_bmax_cobertura')
-      .select('cidade, estado, ddd, rep_bmax')
+      .select('cidade, estado, ddd, rep_bmax, vendedor_tecnico')
       .eq('estado', estado)
       .eq('cidade', cidade)
       .order('ddd');
@@ -4047,7 +4058,7 @@ async function cobBuscar() {
     var dddsVistos = {};
     var dataUniq = [];
     for (var i = 0; i < data.length; i++) {
-      var key = (data[i].ddd || '') + '|' + (data[i].rep_bmax || '');
+      var key = (data[i].ddd || '') + '|' + (data[i].rep_bmax || '') + '|' + (data[i].vendedor_tecnico || '');
       if (!dddsVistos[key]) { dddsVistos[key] = true; dataUniq.push(data[i]); }
     }
 
@@ -4057,7 +4068,7 @@ async function cobBuscar() {
     var rows = '';
     for (var j = 0; j < dataUniq.length; j++) {
       var r = dataUniq[j];
-      var v = r.ddd ? getVendedorBoxer(r.ddd) : null;
+      var v = (r.vendedor_tecnico || r.ddd) ? getVendedorDoLead({ vendedorTecnico: r.vendedor_tecnico, ddd: r.ddd }) : null;
       var repBmax = r.rep_bmax || '—';
       var vendTxt = v
         ? '<span class="dot" style="background:' + (v.cor||'#25bbee') + ';display:inline-block;vertical-align:middle;margin-right:5px"></span>' +
